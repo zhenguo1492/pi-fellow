@@ -92,6 +92,12 @@ export class PiRpcSessionManager {
     private _shim: RpcSessionShim | undefined;
     private _unsubscribe: (() => void) | undefined;
     private _messages: any[] = [];
+    /** `_messages` JSON as last fetched; unchanged refreshes keep the previous array and revision. */
+    private _messagesKey = '';
+    private _messagesRevision = 0;
+    /** Single-flight message refresh: concurrent callers share the run, and one queued rerun picks up newer data. */
+    private _messagesRefresh: Promise<void> | null = null;
+    private _messagesRefreshQueued = false;
     private _cachedModels: ModelInfo[] = [];
     private _cachedSkills: SkillInfo[] = [];
     /** `_cachedModels` + `_cachedSkills` as last announced to `onDidChangeCatalog` listeners. */
@@ -278,19 +284,7 @@ export class PiRpcSessionManager {
         if (agentEvent.type === 'agent_end' && this._shim) {
             this._shim.isStreaming = false;
         }
-        // The task is over (a retry continues it): the files it changed are free for the voice agent again.
-        if (agentEvent.type === 'agent_end' && agentEvent.willRetry !== true) {
-            this._bridge.clearWorkerEdits();
-        }
-
-        this.events.dispatch(agentEvent);
-
-        if (agentEvent.type === 'agent_end' && this._shim) {
-            void this.syncFromRpc();
-        }
-        if (agentEvent.type === 'message_end') {
-            void this._refreshMessages();
-        }
+        // Update shim state before listeners run, so a listener's synchronous stateSync is current.
         if (agentEvent.type === 'context_usage' && this._shim) {
             const usage = agentEvent.usage as RpcSessionStats['contextUsage'] | undefined;
             if (usage) {
@@ -306,6 +300,19 @@ export class PiRpcSessionManager {
             if (Array.isArray(tools)) {
                 this._shim.activeToolNames = tools.map(String);
             }
+        }
+        // The task is over (a retry continues it): the files it changed are free for the voice agent again.
+        if (agentEvent.type === 'agent_end' && agentEvent.willRetry !== true) {
+            this._bridge.clearWorkerEdits();
+        }
+
+        this.events.dispatch(agentEvent);
+
+        if (agentEvent.type === 'agent_end' && this._shim) {
+            void this.syncFromRpc();
+        }
+        if (agentEvent.type === 'message_end') {
+            void this._refreshMessages();
         }
     }
 
@@ -369,20 +376,48 @@ export class PiRpcSessionManager {
         }
     }
 
-    private async _refreshMessages(): Promise<void> {
+    private _refreshMessages(): Promise<void> {
+        if (this._messagesRefresh) {
+            this._messagesRefreshQueued = true;
+            return this._messagesRefresh;
+        }
+        const run = (async () => {
+            do {
+                this._messagesRefreshQueued = false;
+                await this._refreshMessagesOnce();
+            } while (this._messagesRefreshQueued);
+        })();
+        let tracked: Promise<void>;
+        tracked = run.finally(() => {
+            if (this._messagesRefresh === tracked) {
+                this._messagesRefresh = null;
+            }
+        });
+        this._messagesRefresh = tracked;
+        return tracked;
+    }
+
+    private async _refreshMessagesOnce(): Promise<void> {
         try {
-            this._messages = (await this._bridge.getMessages()) as any[];
-            await this._attachForkEntryIds();
+            const next = await this._bridge.getMessages();
+            await this._attachForkEntryIds(next);
+            const key = JSON.stringify(next);
+            if (key === this._messagesKey) {
+                return;
+            }
+            this._messages = next;
+            this._messagesKey = key;
+            this._messagesRevision++;
         } catch (err: unknown) {
             const message = err instanceof Error ? err.message : String(err);
             this._outputChannel.appendLine(`Loading session messages failed: ${message}`);
         }
     }
 
-    private async _attachForkEntryIds(): Promise<void> {
+    private async _attachForkEntryIds(messages: unknown[]): Promise<void> {
         try {
             const forkMessages = await this._bridge.getForkMessages();
-            enrichUserMessagesWithForkEntryIds(this._messages, forkMessages);
+            enrichUserMessagesWithForkEntryIds(messages, forkMessages);
         } catch {
             /* fork list optional */
         }
@@ -866,6 +901,11 @@ export class PiRpcSessionManager {
         return this._messages;
     }
 
+    /** Changes only when a refresh loads different messages; lets the host skip resending unchanged history. */
+    get messagesRevision(): number {
+        return this._messagesRevision;
+    }
+
     getMessages(): any[] {
         return this._messages;
     }
@@ -908,12 +948,17 @@ export class PiRpcSessionManager {
 
     setMessages(msgs: any[]): void {
         this._messages = msgs;
+        this._messagesKey = JSON.stringify(msgs);
+        this._messagesRevision++;
     }
 
-    serializeState(): SerializedAgentState {
+    serializeState(includeMessages = true): SerializedAgentState {
         const shim = this._shim;
         return {
-            messages: this._messages.map(safeSerialize),
+            messages: includeMessages
+                ? this._messages.map((m) => (m && typeof m === 'object' && !Array.isArray(m) ? { ...m } : m))
+                : undefined,
+            messagesRevision: this._messagesRevision,
             model: shim?.model
                 ? { provider: shim.model.provider, id: shim.model.id, name: shim.model.name }
                 : undefined,
@@ -1051,14 +1096,6 @@ export class PiRpcSessionManager {
 
     static async disposeGlobal(): Promise<void> {
         /* no global state */
-    }
-}
-
-function safeSerialize(obj: unknown): unknown {
-    try {
-        return JSON.parse(JSON.stringify(obj));
-    } catch {
-        return { _serializationFailed: true };
     }
 }
 

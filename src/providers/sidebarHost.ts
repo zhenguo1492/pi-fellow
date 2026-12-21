@@ -15,7 +15,7 @@ export interface SidebarHost {
     readonly activeTab: TabState | undefined;
     currentBackend: AgentBackend;
     post(message: ServerMessage): void;
-    sendStateSync(): void;
+    sendStateSync(forceMessages?: boolean): void;
     /** Pull latest messages/model from Pi RPC, then push to webview (avoids stale/laggy chat). */
     pushStateSync(): Promise<void>;
     postModelFooter(tab?: TabState): void;

@@ -15,6 +15,12 @@ const MAX_PENDING = 16;
 export class VoiceOriginTracker {
     private _pending: string[] = [];
     private readonly _keys = new Set<string>();
+    private _revision = 0;
+
+    /** Bumped when the set of claimed messages changes, so the host resends history metadata. */
+    get revision(): number {
+        return this._revision;
+    }
 
     /** A voice send is about to submit `text` as a prompt or steer. */
     expect(text: string): void {
@@ -46,6 +52,7 @@ export class VoiceOriginTracker {
         }
         this._pending.splice(idx, 1);
         this._keys.add(messageKey(message, ordinal));
+        this._revision++;
         return true;
     }
 
@@ -56,10 +63,15 @@ export class VoiceOriginTracker {
     /** The tab moved to another session: drop sends in flight and ordinal keys (they index the old history). */
     resetSession(): void {
         this._pending = [];
+        let changed = false;
         for (const key of this._keys) {
             if (key.startsWith('o:')) {
                 this._keys.delete(key);
+                changed = true;
             }
+        }
+        if (changed) {
+            this._revision++;
         }
     }
 }

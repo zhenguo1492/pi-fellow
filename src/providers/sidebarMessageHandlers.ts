@@ -80,7 +80,8 @@ export function conversationHandlers(
             host.postModelFooter(tab);
         },
         getState: () => {
-            host.sendStateSync();
+            // A fresh/reloaded webview always gets the history, even if the host already sent it once.
+            host.sendStateSync(true);
         },
         getSlashCommands: async (_msg, tab) => {
             // The chat asks as soon as it loads, which can be before the tab's worker is up. A worker that
