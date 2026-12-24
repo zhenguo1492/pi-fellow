@@ -347,7 +347,13 @@ export interface ConnectionStatus {
 }
 
 export interface SerializedAgentState {
-    messages: any[];
+    /** Omitted when unchanged since the previous sync of the same tab; the webview keeps its copy. */
+    messages?: any[];
+    /**
+     * Bumped by the host when `messages` changes. The webview only rebuilds the transcript
+     * when this revision (or the session/tab) changes, not on every stateSync.
+     */
+    messagesRevision?: number;
     model?: { provider: string; id: string; name?: string };
     thinkingLevel?: string;
     isStreaming: boolean;

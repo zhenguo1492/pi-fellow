@@ -9,7 +9,14 @@ import { bindCheckpointButtons, bindMessageActionButtons, bindRedoButtons } from
 import { extractText, isTurnPrompt, messageFingerprint } from './messageContent';
 import { renderMessage } from './messageRender';
 import { bindPendingMessageClamps, updatePendingMessagesInChat } from './pendingMessages';
-import { hasUserScrolled, isNearBottom, jumpMessagesScroll, scrollToBottom, setDetachedHistory } from './scroll';
+import {
+    getScrollIntentEpoch,
+    hasUserScrolled,
+    jumpMessagesScroll,
+    pinMessagesToBottom,
+    scrollToBottom,
+    setDetachedHistory,
+} from './scroll';
 import { state } from './state';
 import { captureThinkingViewState, restoreThinkingScroll } from './thinking';
 import {
@@ -230,6 +237,105 @@ function watchTranscriptWidth(container: HTMLElement): void {
     watchedTranscript = container;
 }
 
+interface AnchorRestoreState {
+    container: HTMLElement;
+    turn: string;
+    offset: number;
+    epoch: number;
+}
+
+let anchorRestoreFrame: number | undefined;
+let anchorRestoreState: AnchorRestoreState | null = null;
+let anchorRestoreNeedsOneMore = false;
+
+function anchorElementFor(container: HTMLElement, turn: string): HTMLElement | null {
+    return (
+        container
+            .querySelector(`.message-group-user[data-turn="${turn}"]`)
+            ?.closest<HTMLElement>('.chat-turn') ?? null
+    );
+}
+
+function alignScrollAnchor(state: AnchorRestoreState): boolean {
+    const anchor = anchorElementFor(state.container, state.turn);
+    if (!anchor) {
+        return false;
+    }
+    const delta = anchor.getBoundingClientRect().top - state.container.getBoundingClientRect().top - state.offset;
+    if (Math.abs(delta) < 1) {
+        return false;
+    }
+    const before = state.container.scrollTop;
+    jumpMessagesScroll(state.container, before + delta);
+    return Math.abs(state.container.scrollTop - before) >= 1;
+}
+
+function stepAnchorRestore(): void {
+    anchorRestoreFrame = undefined;
+    const state = anchorRestoreState;
+    if (!state || !state.container.isConnected) {
+        return;
+    }
+    if (getScrollIntentEpoch() !== state.epoch) {
+        return;
+    }
+    const moved = alignScrollAnchor(state);
+    const checkAfterLayout = anchorRestoreNeedsOneMore;
+    anchorRestoreNeedsOneMore = false;
+    if (moved || checkAfterLayout) {
+        anchorRestoreFrame = requestAnimationFrame(stepAnchorRestore);
+    }
+}
+
+function cancelAnchorRestore(): void {
+    anchorRestoreState = null;
+    if (anchorRestoreFrame !== undefined) {
+        cancelAnimationFrame(anchorRestoreFrame);
+        anchorRestoreFrame = undefined;
+    }
+}
+
+/**
+ * Put a rebuilt turn back at the offset it had in the viewport. Re-checks on the next frames
+ * because `content-visibility: auto` lays out rebuilt turns only after the frame, changing the
+ * offset of the turns above the anchor; stops if the user takes over scrolling.
+ */
+function restoreScrollAnchor(
+    container: HTMLElement,
+    turn: string | undefined,
+    offset: number,
+    fallback: number,
+): void {
+    if (turn === undefined) {
+        cancelAnchorRestore();
+        jumpMessagesScroll(container, fallback);
+        return;
+    }
+    const anchor = anchorElementFor(container, turn);
+    if (!anchor) {
+        cancelAnchorRestore();
+        jumpMessagesScroll(container, fallback);
+        return;
+    }
+    const state: AnchorRestoreState = {
+        container,
+        turn,
+        offset,
+        epoch: getScrollIntentEpoch(),
+    };
+    anchorRestoreState = state;
+    const maxPasses = container.querySelectorAll('.chat-turn').length + 4;
+    for (let pass = 0; pass < maxPasses; pass++) {
+        if (!alignScrollAnchor(state)) {
+            break;
+        }
+    }
+    anchorRestoreNeedsOneMore = true;
+    if (anchorRestoreFrame === undefined) {
+        anchorRestoreFrame = requestAnimationFrame(stepAnchorRestore);
+    }
+}
+
 /**
  * Rebuilds the transcript history from `state.messages`, keeping the viewport, folds, and live nodes.
  * Only a window of turns is built (see `turnWindows`): a long history would otherwise rebuild
@@ -242,8 +348,18 @@ export function updateMessages(): void {
 
     // The rebuild below tears down and recreates every history node; a layout
     // mid-rebuild clamps scrollTop to the half-built height. Pin the viewport.
-    const followBottom = !hasUserScrolled() && isNearBottom();
+    // Follow intent is tracked by user scrolling, not current proximity: streamed
+    // tool cards can push the bottom away in a single frame.
+    const followBottom = !hasUserScrolled();
     const prevScrollTop = container.scrollTop;
+    const viewTop = container.getBoundingClientRect().top;
+    const anchorEl = followBottom
+        ? undefined
+        : [...container.querySelectorAll<HTMLElement>('.chat-turn')].find(
+              (turn) => turn.getBoundingClientRect().bottom > viewTop,
+          );
+    const anchorTurn = anchorEl?.querySelector<HTMLElement>('.message-group-user')?.dataset.turn;
+    const anchorOffset = anchorEl ? anchorEl.getBoundingClientRect().top - viewTop : 0;
 
     const thinkingScroll = captureThinkingViewState();
     captureToolsOpenState();
@@ -428,7 +544,12 @@ export function updateMessages(): void {
     }
     updatePendingMessagesInChat();
     restoreThinkingScroll(thinkingScroll, liveThinkKey);
-    jumpMessagesScroll(container, followBottom ? container.scrollHeight : prevScrollTop);
+    if (followBottom) {
+        cancelAnchorRestore();
+        pinMessagesToBottom(container);
+    } else {
+        restoreScrollAnchor(container, anchorTurn, anchorOffset, prevScrollTop);
+    }
     // Detached, the live reply and the queued messages belong to turns that are not rendered.
     container.classList.toggle('messages--detached', detached);
     setDetachedHistory(detached ? showLatestTurns : null);

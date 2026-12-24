@@ -20,6 +20,10 @@ import { updateEffortControl, updatePermissionControl } from './permission';
 import { syncToolApprovalCards } from './toolApproval';
 import { isSkeletonBuilt, render, updateTuiToggle } from './layout';
 
+/** Host message revision and session the rendered transcript reflects. */
+let transcriptRevision: number | undefined;
+let transcriptSessionKey = '';
+
 export function applyStateSync(s: SerializedAgentState): void {
     const prevTab = state.activeTabId;
     const tabSwitched = prevTab !== (s.activeTabId ?? '');
@@ -27,7 +31,10 @@ export function applyStateSync(s: SerializedAgentState): void {
     const prevStreamingText = state.streamingText;
     const prevStreamingThinking = state.streamingThinking;
     const prevIsThinking = state.isThinking;
-    state.messages = s.messages ?? [];
+    const prevStreaming = state.isStreaming;
+    const prevRollbackPoint = state.rollbackPoint;
+    const prevRestoringHistory = state.restoringHistory;
+    const prevActiveBackend = state.activeBackend;
     state.isStreaming = s.isStreaming;
     state.model = s.model;
     state.thinkingLevel = s.thinkingLevel;
@@ -87,16 +94,41 @@ export function applyStateSync(s: SerializedAgentState): void {
     // The model chip picks for what the composer talks to; each keeps its own model.
     setPickerTarget(botView ? 'voice' : 'worker');
 
+    const sessionKey = `${state.activeTabId}\0${state.sessionId ?? ''}`;
+    const nextRevision = s.messagesRevision;
+    // Metadata-only syncs (context, queue, retries, ...) keep the same revision: do not
+    // overwrite locally updated messages or rebuild the DOM for them.
+    const messagesChanged =
+        tabSwitched ||
+        nextRevision === undefined ||
+        transcriptRevision === undefined ||
+        nextRevision !== transcriptRevision ||
+        sessionKey !== transcriptSessionKey;
+    if (messagesChanged) {
+        state.messages = s.messages ?? (tabSwitched ? [] : state.messages);
+    }
+    const transcriptChanged =
+        messagesChanged ||
+        tabSwitched ||
+        prevStreaming !== state.isStreaming ||
+        prevRollbackPoint !== state.rollbackPoint ||
+        prevRestoringHistory !== state.restoringHistory ||
+        prevActiveBackend !== state.activeBackend;
+
     if (tabSwitched || !isSkeletonBuilt()) {
         render();
         if (tabSwitched) restoreComposerDraft(state.activeTabId);
         resetUserScroll();
         scrollToBottom(true);
         updateScrollButton();
+        transcriptRevision = nextRevision;
+        transcriptSessionKey = sessionKey;
     } else {
         updateTabs();
         updateStreamingUI();
-        updateMessages();
+        if (transcriptChanged) updateMessages();
+        transcriptRevision = nextRevision;
+        transcriptSessionKey = sessionKey;
         updateInputArea();
         updatePermissionControl();
         syncToolApprovalCards();

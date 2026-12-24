@@ -14,6 +14,11 @@
 
 .chat-turn {
     margin-bottom: 2px;
+    /* Keep off-screen turns out of layout and paint: a sidebar width drag then only
+       reflows the turns on screen instead of the whole rendered window. `auto` keeps
+       each turn's last laid-out height for scrollbar sizing once it has been shown. */
+    content-visibility: auto;
+    contain-intrinsic-size: auto 300px;
 }
 
 /* At an end of a long history's rendered window; scrolling to it renders the earlier / later turns. */

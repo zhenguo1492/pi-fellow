@@ -1,6 +1,5 @@
 import { state } from './state';
 import { extractText, failedConnectionFromAssistant, lastAssistantMessage } from './messageContent';
-import { resetUserScroll } from './scroll';
 import { getToolLabel } from './toolFormat';
 import { clearStreamingToolArtifacts, renderToolEnd, renderToolStart, renderToolUpdate } from './tools';
 import { showError, updateConnectionBanner } from './banners';
@@ -77,7 +76,8 @@ export function handleAgentEvent(event: any): void {
             resetStreamingMessage();
             clearStreamingToolArtifacts();
             setStreamPhase('waiting');
-            resetUserScroll();
+            // Composer sends and queued prompts move the view to the bottom themselves; starting a
+            // run must not yank back a reader who scrolled up during an automatic/queued turn.
             updateInputArea();
             updateConnectionBanner();
             updateStreamingUI();

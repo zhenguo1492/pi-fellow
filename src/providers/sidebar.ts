@@ -81,6 +81,11 @@ export class SidebarProvider implements vscode.WebviewViewProvider, WorkerContro
     private _extensionUri: vscode.Uri;
     private _outputChannel: vscode.OutputChannel;
     private _planDocument: PlanDocumentProvider;
+    /** State syncs run one at a time; overlapping requests collapse into at most one follow-up. */
+    private _pushStateSyncInFlight: Promise<void> | undefined;
+    private _pushStateSyncPending: Promise<void> | undefined;
+    /** Key of the history last posted to the webview; matching syncs omit the bulk `messages` payload. */
+    private _sentMessagesKey: string | undefined;
     private _modelStatus?: ModelStatusTracker;
     /** Mic dictation into the composer. */
     readonly voiceInput: VoiceInput;
@@ -264,6 +269,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, WorkerContro
         _token: vscode.CancellationToken,
     ): void {
         this._view = webviewView;
+        this._sentMessagesKey = undefined;
 
         // Attached images show in the Bot view straight from disk: pasted ones, and the workspace's files.
         this._imageFolders = [
@@ -324,6 +330,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, WorkerContro
             // webview lifecycle. Clearing them here makes hidden conversations stop syncing.
             if (this._view === webviewView) {
                 this._view = undefined;
+                this._sentMessagesKey = undefined;
                 this._botView.syncBotViewVisibility();
             }
         });
@@ -433,8 +440,35 @@ export class SidebarProvider implements vscode.WebviewViewProvider, WorkerContro
         return this._worker.typeIntoTui(tabId, keys);
     }
 
-    /** Pull latest messages/model from Pi RPC, then push to webview (avoids stale/laggy chat). */
-    async pushStateSync(): Promise<void> {
+    /**
+     * Pull latest messages/model from Pi RPC, then push to webview (avoids stale/laggy chat).
+     * Concurrent callers share the in-flight sync and schedule one follow-up for both, so a
+     * burst of agent events cannot stack overlapping full-state syncs.
+     */
+    pushStateSync(): Promise<void> {
+        if (!this._pushStateSyncInFlight) {
+            let run: Promise<void>;
+            run = this._pushStateSyncNow().finally(() => {
+                if (this._pushStateSyncInFlight === run) {
+                    this._pushStateSyncInFlight = undefined;
+                }
+            });
+            this._pushStateSyncInFlight = run;
+            return run;
+        }
+        if (!this._pushStateSyncPending) {
+            const pending = this._pushStateSyncInFlight
+                .catch(() => undefined)
+                .then(() => {
+                    this._pushStateSyncPending = undefined;
+                    return this.pushStateSync();
+                });
+            this._pushStateSyncPending = pending;
+        }
+        return this._pushStateSyncPending;
+    }
+
+    private async _pushStateSyncNow(): Promise<void> {
         const tab = this._backends.activeTab;
         if (!tab) {
             return;
@@ -475,10 +509,25 @@ export class SidebarProvider implements vscode.WebviewViewProvider, WorkerContro
         return this._sessionPanel.openSessionTree();
     }
 
-    sendStateSync(): void {
+    /** Key of what the webview's copy of the active tab's history reflects. */
+    private _messagesKeyFor(tab: TabState): string {
+        const session = tab.session.session;
+        return [
+            tab.id,
+            session?.sessionId ?? '',
+            session?.sessionFile ?? '',
+            tab.session.messagesRevision,
+            tab.suspendedMessages.length,
+            tab.messageMeta.size,
+            tab.voiceOrigins.revision,
+        ].join('\0');
+    }
+
+    sendStateSync(forceMessages = false): void {
         this._noteActiveTask();
         const tab = this._backends.activeTab;
         if (!tab) {
+            this._sentMessagesKey = undefined;
             // Every tab closed: the chat shows its empty state, with the backend and the voice status.
             this._post({
                 type: 'stateSync',
@@ -498,11 +547,13 @@ export class SidebarProvider implements vscode.WebviewViewProvider, WorkerContro
             return;
         }
 
-        const state = tab.session.serializeState();
+        const messagesKey = this._messagesKeyFor(tab);
+        const includeMessages = forceMessages || messagesKey !== this._sentMessagesKey;
+        const state = tab.session.serializeState(includeMessages);
         state.isStreaming = this._queue.uiIsStreaming(tab);
-        if (tab.suspendedMessages.length > 0) {
+        if (includeMessages && tab.suspendedMessages.length > 0) {
             state.messages = [
-                ...state.messages,
+                ...(state.messages ?? []),
                 ...tab.suspendedMessages.map((m) => safeSerialize(m)),
             ];
         }
@@ -541,27 +592,32 @@ export class SidebarProvider implements vscode.WebviewViewProvider, WorkerContro
             void openPlanDocument(this._planDocument, sessionId);
         }
 
-        let assistantOrdinal = 0;
-        let userOrdinal = 0;
-        for (let i = 0; i < state.messages.length; i++) {
-            if (state.messages[i].role === 'assistant') {
-                const meta = tab.messageMeta.get(assistantOrdinal);
-                if (meta) {
-                    state.messages[i]._thinkingDurationSec = meta.thinkingDurationSec;
-                    state.messages[i]._messageEndTime = meta.messageEndTime;
+        if (state.messages) {
+            let assistantOrdinal = 0;
+            let userOrdinal = 0;
+            for (let i = 0; i < state.messages.length; i++) {
+                if (state.messages[i].role === 'assistant') {
+                    const meta = tab.messageMeta.get(assistantOrdinal);
+                    if (meta) {
+                        state.messages[i]._thinkingDurationSec = meta.thinkingDurationSec;
+                        state.messages[i]._messageEndTime = meta.messageEndTime;
+                    }
+                    assistantOrdinal++;
+                } else if (state.messages[i].role === 'user') {
+                    if (tab.voiceOrigins.isFromVoice(state.messages[i], userOrdinal)) {
+                        state.messages[i]._fromVoice = true;
+                    }
+                    userOrdinal++;
                 }
-                assistantOrdinal++;
-            } else if (state.messages[i].role === 'user') {
-                if (tab.voiceOrigins.isFromVoice(state.messages[i], userOrdinal)) {
-                    state.messages[i]._fromVoice = true;
-                }
-                userOrdinal++;
             }
         }
         state.activeBackend = this._backends.current;
         state.voiceReadiness = voiceReadiness();
         state.voice = this._botView.voiceStatus;
         this._post({ type: 'stateSync', state });
+        if (this._view) {
+            this._sentMessagesKey = includeMessages ? messagesKey : this._sentMessagesKey;
+        }
         this._modelStatus?.setSession(tab.session);
         this._tabs.schedulePersistOpenTabs();
         this._queue.maybeDrainQueuedMessages(tab, true);

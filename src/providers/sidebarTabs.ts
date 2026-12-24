@@ -10,7 +10,7 @@ import { CheckpointManager } from './checkpoint';
 import { DiffManager } from './diff';
 import type { ModelStatusTracker } from './model-status';
 import type { SidebarBackends } from './sidebarBackends';
-import { safeSerialize, type SidebarHost } from './sidebarHost';
+import type { SidebarHost } from './sidebarHost';
 import type { MessageHandlers } from './sidebarMessageHandlers';
 import {
     applyAgentEvent,
@@ -382,18 +382,17 @@ export class SidebarTabs {
         updateTabName(tab);
 
         if (isActive) {
-            this._host.post({ type: 'agentEvent', event: safeSerialize(event) });
+            // RPC events are JSON.parse output, already plain structured-clone data. A full state
+            // pull is only needed when the event may change history/session state; the rest are
+            // already reflected in the shim and tabs above, so push them without an RPC round trip.
+            this._host.post({ type: 'agentEvent', event });
 
             if (
-                event.type === 'agent_start' ||
                 event.type === 'agent_end' ||
                 event.type === 'message_end' ||
                 event.type === 'turn_end' ||
                 event.type === 'tool_execution_end' ||
-                event.type === 'auto_retry_start' ||
-                event.type === 'auto_retry_end' ||
                 event.type === 'compaction_end' ||
-                event.type === 'queue_update' ||
                 (event.type === 'message_start' &&
                     typeof event.message === 'object' &&
                     event.message !== null &&
@@ -401,15 +400,21 @@ export class SidebarTabs {
                     event.message.steering === true)
             ) {
                 void this._host.pushStateSync();
-            } else if (event.type === 'context_usage') {
-                void this._host.pushStateSync();
+            } else if (
+                event.type === 'agent_start' ||
+                event.type === 'auto_retry_start' ||
+                event.type === 'auto_retry_end' ||
+                event.type === 'queue_update' ||
+                event.type === 'context_usage'
+            ) {
+                this._host.sendStateSync();
             }
         } else if (
             event.type === 'agent_start' ||
             event.type === 'agent_end' ||
             event.type === 'turn_end'
         ) {
-            void this._host.pushStateSync();
+            this._host.sendStateSync();
         }
 
     }
